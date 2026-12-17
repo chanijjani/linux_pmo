@@ -178,6 +178,7 @@ int enable_vpma_access(struct vpma_area_struct *vpma, __u64 size,
 	int i;
 	__u64 phys_primary = vpma->phys_primary;
 	pmo_init_tracking(vpma);
+	atomic_set(&vpma->verify_failed, 0);
 
 
 	vma->vm_flags = ((((prot_type == 'w')||(prot_type == 'W')) ?
@@ -331,11 +332,9 @@ int do_detach(struct mm_struct *mm, char *path)
 	pmem_proxy_drain_vpma(vpma);
 
 	if (PMO_ASYNC_CHECKSUM_IS_ENABLED()) {
-		/* Push out the partial batch, then wait for every queued
-		 * verification to finish: the work items hold a raw vpma
-		 * pointer and must not outlive the detach. */
-		pmo_flush_verify_batch(vpma);
-		pmo_wait_verify_work();
+		/* Push out any partial batch and wait for every queued
+		 * verification of this vpma to finish before detach teardown. */
+		pmo_wait_verify_vpma(vpma);
 		trace_printk("Verification work drained before detach.\n");
 	}
 

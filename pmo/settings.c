@@ -797,10 +797,72 @@ static struct proc_ops pmo_hash_algo_fops = {
 	.proc_write = pmo_hash_algo_write,
 };
 
+/* /proc/pmo/inject_fault: one-shot fault injector for E4 real-PM validation.
+ * Write page index >= 0 to arm a single mismatch (auto-resets to -1 once fired),
+ * or -1 to disarm. */
+static ssize_t pmo_inject_fault_write(struct file *filp,
+		const char __user *buff, size_t len, loff_t *off)
+{
+	int page;
+
+	if (kstrtoint_from_user(buff, len, 0, &page) || page < -1) {
+		printk(KERN_WARNING "inject_fault must be >= -1\n");
+		return -EINVAL;
+	}
+	atomic_set(&pmo_inject_fault_page, page);
+	return len;
+}
+
+static ssize_t pmo_inject_fault_read(struct file *file,
+		char __user *ubuf, size_t count, loff_t *ppos)
+{
+	char buf[16];
+	int n = scnprintf(buf, sizeof(buf), "%d\n",
+			atomic_read(&pmo_inject_fault_page));
+
+	return simple_read_from_buffer(ubuf, count, ppos, buf, n);
+}
+
+static struct proc_ops pmo_inject_fault_fops = {
+	.proc_read = pmo_inject_fault_read,
+	.proc_write = pmo_inject_fault_write,
+};
+
+/* /proc/pmo/fault_signal: optional signal number (0 = disabled, e.g., 10 =
+ * SIGUSR1) delivered to vpma->calling_pid immediately on mismatch detection. */
+static ssize_t pmo_fault_signal_write(struct file *filp,
+		const char __user *buff, size_t len, loff_t *off)
+{
+	int sig;
+
+	if (kstrtoint_from_user(buff, len, 0, &sig) || sig < 0 || sig > 64) {
+		printk(KERN_WARNING "fault_signal must be 0..64\n");
+		return -EINVAL;
+	}
+	WRITE_ONCE(pmo_fault_signal, sig);
+	return len;
+}
+
+static ssize_t pmo_fault_signal_read(struct file *file,
+		char __user *ubuf, size_t count, loff_t *ppos)
+{
+	char buf[16];
+	int n = scnprintf(buf, sizeof(buf), "%d\n", READ_ONCE(pmo_fault_signal));
+
+	return simple_read_from_buffer(ubuf, count, ppos, buf, n);
+}
+
+static struct proc_ops pmo_fault_signal_fops = {
+	.proc_read = pmo_fault_signal_read,
+	.proc_write = pmo_fault_signal_write,
+};
+
 struct proc_dir_entry *pmo_checksum_batch_size_entry;
 struct proc_dir_entry *pmo_verify_cost_ns_entry;
 struct proc_dir_entry *pmo_hash_algo_entry;
 struct proc_dir_entry *pmo_proxy_capacity_pct_entry;
+struct proc_dir_entry *pmo_inject_fault_entry;
+struct proc_dir_entry *pmo_fault_signal_entry;
 
 void pmo_proc_init(void)
 {
@@ -819,6 +881,10 @@ void pmo_proc_init(void)
 	pmo_hash_algo_entry = proc_create("hash_algo", 0660, dir, &pmo_hash_algo_fops);
 	pmo_proxy_capacity_pct_entry = proc_create("proxy_capacity_pct", 0660, dir,
 			&pmo_proxy_capacity_pct_fops);
+	pmo_inject_fault_entry = proc_create("inject_fault", 0660, dir,
+			&pmo_inject_fault_fops);
+	pmo_fault_signal_entry = proc_create("fault_signal", 0660, dir,
+			&pmo_fault_signal_fops);
 	pmo_proc_stats_init(dir);
 	return;
 }
@@ -852,6 +918,16 @@ static int pmo_stats_show(struct seq_file *m, void *v)
 		   pages > 0 ? pm_access / pages : 0);
 	seq_printf(m, "avg_page_iv_ns %llu\n",
 		   pages > 0 ? page_iv / pages : 0);
+	seq_printf(m, "psync_verify_wait_ns %lld\n",
+		   (long long)atomic64_read(&pmo_psync_verify_wait_ns));
+	seq_printf(m, "psync_verify_inflight %lld\n",
+		   (long long)atomic64_read(&pmo_psync_verify_inflight_total));
+	seq_printf(m, "psync_verify_calls %lld\n",
+		   (long long)atomic64_read(&pmo_psync_verify_calls));
+	seq_printf(m, "verify_mismatches %lld\n",
+		   (long long)atomic64_read(&pmo_verify_mismatches));
+	seq_printf(m, "verify_aborts %lld\n",
+		   (long long)atomic64_read(&pmo_verify_aborts));
 	return 0;
 }
 
@@ -869,6 +945,11 @@ static ssize_t pmo_stats_write(struct file *filp, const char __user *buf,
 	s->pages_touched    = 0;
 	s->psynctime_other  = 0;
 	atomic64_set(&s->psynctime_iv, 0);
+	atomic64_set(&pmo_psync_verify_wait_ns, 0);
+	atomic64_set(&pmo_psync_verify_inflight_total, 0);
+	atomic64_set(&pmo_psync_verify_calls, 0);
+	atomic64_set(&pmo_verify_mismatches, 0);
+	atomic64_set(&pmo_verify_aborts, 0);
 	return len;
 }
 

@@ -15,6 +15,18 @@ struct checksum_work {
 
 static struct workqueue_struct *verify_wq;
 
+/* K1: verification-barrier wait statistics (exported via /proc/pmo/stats
+ * and pmo_dump_stats). */
+atomic64_t pmo_psync_verify_wait_ns = ATOMIC64_INIT(0);
+atomic64_t pmo_psync_verify_inflight_total = ATOMIC64_INIT(0);
+atomic64_t pmo_psync_verify_calls = ATOMIC64_INIT(0);
+
+static inline void pmo_verify_complete_one(struct vpma_area_struct *vpma)
+{
+	if (atomic_dec_and_test(&vpma->verify_inflight))
+		wake_up_all(&vpma->verify_done_wq);
+}
+
 void _checksum_work_func(struct work_struct *work) {
 	struct checksum_work *cwork = container_of(work,
 		struct checksum_work, work);
@@ -31,6 +43,7 @@ void _checksum_work_func(struct work_struct *work) {
 	}
 
 	kfree(cwork);
+	pmo_verify_complete_one(vpma);
 }
 
 int _verify_fault_thread(void *_fault_ptr )
@@ -43,6 +56,7 @@ int _verify_fault_thread(void *_fault_ptr )
 
 	while(!kthread_should_stop()) {
 		handle_pmo_hash_identical(vpma, primary, pagenum, true);
+		pmo_verify_complete_one(vpma);
 		if(kthread_should_park())
 			kthread_parkme();
 	}
@@ -58,8 +72,9 @@ void nonblocking_verify_fault(struct vpma_area_struct *vpma,
 
 	if (thread_num > 1) {
 		unsigned long flags;
+		struct checksum_work *to_queue_prev = NULL;
+		struct checksum_work *to_queue_new = NULL;
 		struct checksum_work *cwork = NULL;
-		bool enqueue_now = false;
 
 		spin_lock_irqsave(&vpma->verify_batch_lock, flags);
 
@@ -71,38 +86,44 @@ void nonblocking_verify_fault(struct vpma_area_struct *vpma,
 				spin_unlock_irqrestore(&vpma->verify_batch_lock, flags);
 				return;
 			} else {
-				// Current batch is full or non-contiguous, enqueue it
-				cwork = active;
+				/* Current batch is full or non-contiguous: take ownership
+				 * and increment verify_inflight before unlocking so
+				 * pmo_wait_verify_vpma() cannot miss it. */
+				to_queue_prev = active;
 				vpma->active_verify_batch = NULL;
-				enqueue_now = true;
+				atomic_inc(&vpma->verify_inflight);
 			}
 		}
 
-		if (enqueue_now && cwork) {
-			queue_work(verify_wq, &cwork->work);
-		}
+		/* Create a new batch or single item */
+		cwork = kmalloc(sizeof(*cwork), GFP_ATOMIC);
+		if (cwork) {
+			cwork->vpma = vpma;
+			cwork->pagenum = pagenum;
+			cwork->num_pages = 1;
+			INIT_WORK(&cwork->work, _checksum_work_func);
 
-		// Create a new batch or single item
-		cwork = kmalloc(sizeof(*cwork), GFP_ATOMIC); // Use ATOMIC as we are in spinlock
-		if (!cwork) {
-			spin_unlock_irqrestore(&vpma->verify_batch_lock, flags);
-			return;
+			if (batch_size > 1) {
+				vpma->active_verify_batch = cwork;
+			} else {
+				to_queue_new = cwork;
+				atomic_inc(&vpma->verify_inflight);
+			}
 		}
-		cwork->vpma = vpma;
-		cwork->pagenum = pagenum;
-		cwork->num_pages = 1;
-		INIT_WORK(&cwork->work, _checksum_work_func);
+		spin_unlock_irqrestore(&vpma->verify_batch_lock, flags);
 
-		if (batch_size > 1) {
-			vpma->active_verify_batch = cwork;
-			spin_unlock_irqrestore(&vpma->verify_batch_lock, flags);
-		} else {
-			spin_unlock_irqrestore(&vpma->verify_batch_lock, flags);
-			queue_work(verify_wq, &cwork->work);
+		if (to_queue_prev && !queue_work(verify_wq, &to_queue_prev->work)) {
+			kfree(to_queue_prev);
+			pmo_verify_complete_one(vpma);
+		}
+		if (to_queue_new && !queue_work(verify_wq, &to_queue_new->work)) {
+			kfree(to_queue_new);
+			pmo_verify_complete_one(vpma);
 		}
 	}
 	else {
 		trace_printk("[OLD] ASYNC Checksum Verification --> Unpark the verify_thread\n");
+		atomic_inc(&vpma->verify_inflight);
 		kthread_unpark(vpma->working_data[pagenum].verify_thread);
 	}
 
@@ -118,12 +139,26 @@ void pmo_flush_verify_batch(struct vpma_area_struct *vpma)
 	if (vpma->active_verify_batch) {
 		cwork = vpma->active_verify_batch;
 		vpma->active_verify_batch = NULL;
+		atomic_inc(&vpma->verify_inflight);
 	}
 	spin_unlock_irqrestore(&vpma->verify_batch_lock, flags);
 
-	if (cwork) {
-		queue_work(verify_wq, &cwork->work);
+	if (cwork && !queue_work(verify_wq, &cwork->work)) {
+		kfree(cwork);
+		pmo_verify_complete_one(vpma);
 	}
+}
+
+/* K1: Per-vpma verification barrier.  Flushes any pending partial batch and
+ * waits until every verification work item for this vpma has completed,
+ * without waiting on other processes' work in the shared workqueue. */
+void pmo_wait_verify_vpma(struct vpma_area_struct *vpma)
+{
+	if (!PMO_ASYNC_CHECKSUM_IS_ENABLED())
+		return;
+	pmo_flush_verify_batch(vpma);
+	wait_event(vpma->verify_done_wq,
+		atomic_read(&vpma->verify_inflight) == 0);
 }
 
 /* Wait until every verification work item queued so far has run.  Must be

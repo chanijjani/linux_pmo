@@ -7,6 +7,8 @@
 
 #include <crypto/hash.h>
 #include <linux/ktime.h>
+#include <linux/rcupdate.h>
+#include <linux/sched/signal.h>
 #include "../pmo.h"
 #include "../checksum.h"
 
@@ -27,6 +29,33 @@ struct crypto_shash *pmo_shash_tfm;
  * so behaviour is unchanged unless the knobs are written. */
 int pmo_verify_cost_ns = 0;
 char pmo_hash_algo_name[32] = "sha256";
+
+/* K2 mismatch/abort counters and E4 fault-injection knobs:
+ * - pmo_inject_fault_page: >= 0 arms a one-shot checksum mismatch on that
+ *   page index (or at psync for Lazy/WHOLE) and auto-resets to -1 when fired.
+ * - pmo_fault_signal: if > 0 (e.g., SIGUSR1 = 10), deliver that signal to
+ *   vpma->calling_pid immediately upon mismatch detection so eager modes can
+ *   abort and re-execute at T_fd rather than waiting for psync. */
+atomic64_t pmo_verify_mismatches = ATOMIC64_INIT(0);
+atomic64_t pmo_verify_aborts = ATOMIC64_INIT(0);
+atomic_t pmo_inject_fault_page = ATOMIC_INIT(-1);
+int pmo_fault_signal = 0;
+
+static void pmo_notify_verify_fault(struct vpma_area_struct *vpma)
+{
+	int sig = READ_ONCE(pmo_fault_signal);
+	int pid = vpma->calling_pid;
+	struct task_struct *task;
+
+	if (sig <= 0 || pid <= 0)
+		return;
+
+	rcu_read_lock();
+	task = pid_task(find_vpid(pid), PIDTYPE_PID);
+	if (task)
+		send_sig_info(sig, SEND_SIG_PRIV, task);
+	rcu_read_unlock();
+}
 
 /* Busy-wait for pmo_verify_cost_ns nanoseconds to emulate a more (or less)
  * expensive verification primitive.  Uses the monotonic clock so it is robust
@@ -172,8 +201,9 @@ void pmo_cleanup_checksum(void)
 void handle_pmo_hash_identical(struct vpma_area_struct *vpma,
                 void *_data, size_t page_offset, bool async)
 {
-        char sha256hash[32], buffer[33];
+        char sha256hash[32];
 	volatile char mismatch = 0;
+	bool injected = false;
         size_t  primary_sha_offset =
                 pmo_address_to_sha_offset(vpma->phys_primary) + page_offset,
                 shadow_sha_offset =
@@ -190,32 +220,45 @@ void handle_pmo_hash_identical(struct vpma_area_struct *vpma,
         	pmo_stats_start_page_iv(&mm->pmo_stats);
 
         pmo_get_page_hash(sha256hash, _data);
-        if (!PMO_CHECKSUMS_MATCH(sha256hash, primary_sha_offset) &&
-                        !PMO_CHECKSUMS_MATCH(PMO_EMPTY_CHECKSUM, primary_sha_offset)) {
+
+	/* E4 one-shot fault injector: fires after the real hash computation
+	 * so full verification latency is paid before triggering mismatch. */
+	if (unlikely(atomic_read(&pmo_inject_fault_page) == (int)page_offset &&
+		     atomic_cmpxchg(&pmo_inject_fault_page, (int)page_offset, -1)
+		     == (int)page_offset)) {
+		sha256hash[0] ^= 0x01;
+		injected = true;
+	}
+
+        if (injected ||
+            (!PMO_CHECKSUMS_MATCH(sha256hash, primary_sha_offset) &&
+             !PMO_CHECKSUMS_MATCH(PMO_EMPTY_CHECKSUM, primary_sha_offset))) {
 		mismatch = 1;
-                printk(KERN_INFO "PMO hashes with offset %ld are not identical!",
-                                page_offset);
-
-		memcpy(buffer, sha256hash, 32);
-		buffer[32] = 0;
-
-		printk(KERN_INFO "Expected SHA was %s", buffer);
-
-		memcpy(buffer, OFFSET_TO_SHA(shadow_sha_offset), 32);
-		printk(KERN_INFO "But the ctual SHA was %s", buffer);
-		printk(KERN_INFO "The PMO was probably not properly detached.\n");
-		dump_stack();
+		/* K2: latch failure on vpma so psync() aborts and rolls back
+		 * with -EIO instead of committing corrupted data. */
+		atomic_set(&vpma->verify_failed, 1);
+		atomic64_inc(&pmo_verify_mismatches);
+		trace_printk("PMO verify mismatch: offset=%zu injected=%d async=%d\n",
+			     page_offset, injected, async);
+		if (!injected)
+			pr_warn_ratelimited("PMO hashes with offset %zu are not identical!\n",
+					    page_offset);
+		pmo_notify_verify_fault(vpma);
         }
 
-        if(memcmp(PMO_EMPTY_CHECKSUM, sha256hash, 32) == 0)
-                memcpy_flushcache(vpma->shadow + page_offset * PAGE_SIZE,
-                                ZEROED_PAGE, PAGE_SIZE);
-        else
-                memcpy_flushcache(OFFSET_TO_SHA(shadow_sha_offset), sha256hash,
-                                32);
+	/* K2: never write the hash of a corrupted page into the shadow slot
+	 * (prevents laundering bad data with a valid checksum). */
+	if (!mismatch) {
+		if (memcmp(PMO_EMPTY_CHECKSUM, sha256hash, 32) == 0)
+			memcpy_flushcache(vpma->shadow + page_offset * PAGE_SIZE,
+					ZEROED_PAGE, PAGE_SIZE);
+		else
+			memcpy_flushcache(OFFSET_TO_SHA(shadow_sha_offset),
+					sha256hash, 32);
+	}
 
 	if (!PMO_ASYNC_CHECKSUM_IS_ENABLED()) {
-                if (PMO_IS_OLD_EAGER_FAULT_TOLERANCE()) {
+                if (!mismatch && PMO_IS_OLD_EAGER_FAULT_TOLERANCE()) {
                         memcpy_flushcache(OFFSET_TO_SHA(shadow_sha_offset), sha256hash,
                                 32);
                         pmo_barrier();

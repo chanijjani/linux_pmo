@@ -18,6 +18,12 @@ void pmo_dump_stats(struct pmo_stats_struct stats)
 	printk("Psync Total: %lld\nPsync IV: %lld\nPsync Encrypt: %lld\nPsync Other: %lld\n",
 		stats.psynctime_other, atomic64_read(&stats.psynctime_iv),
 		stats.psynctime_encrypt, stats.psynctime_other - stats.psynctime_encrypt - atomic64_read(&stats.psynctime_iv));
+	printk("Psync VerifyWait: %lld ns (inflight: %lld, calls: %lld), Verify Mismatches: %lld, Aborts: %lld\n",
+		(long long)atomic64_read(&pmo_psync_verify_wait_ns),
+		(long long)atomic64_read(&pmo_psync_verify_inflight_total),
+		(long long)atomic64_read(&pmo_psync_verify_calls),
+		(long long)atomic64_read(&pmo_verify_mismatches),
+		(long long)atomic64_read(&pmo_verify_aborts));
 	long long avg_pf_time = stats.pages_touched > 0 ? atomic64_read(&stats.faulttime) / stats.pages_touched : 0;
 	printk("AVG PF time: %lld\nPage Fault time: %lld\nPage IV: %lld\nPage Encrypt: %lld\n\n",
 		avg_pf_time, atomic64_read(&stats.faulttime), atomic64_read(&stats.page_iv), stats.page_encrypt);

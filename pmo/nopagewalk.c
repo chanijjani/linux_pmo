@@ -120,10 +120,8 @@ inline void vpma_clear(struct vpma_area_struct *vpma)
 	/* Keep in sync with pagewalk.c: nothing may still point at the vpma
 	 * when it is freed. */
 	pmo_kill_disable_thread(vpma);
-	if (PMO_ASYNC_CHECKSUM_IS_ENABLED()) {
-		pmo_flush_verify_batch(vpma);
-		pmo_wait_verify_work();
-	}
+	if (PMO_ASYNC_CHECKSUM_IS_ENABLED())
+		pmo_wait_verify_vpma(vpma);
 
 	if(vpma->phys_primary)
 		pmo_unmap(vpma->primary);
@@ -161,6 +159,9 @@ inline void vpma_init(struct vpma_area_struct *vpma)
         mutex_init(&vpma->page_mutex);
 	vpma->active_verify_batch = NULL;
 	spin_lock_init(&vpma->verify_batch_lock);
+	atomic_set(&vpma->verify_inflight, 0);
+	init_waitqueue_head(&vpma->verify_done_wq);
+	atomic_set(&vpma->verify_failed, 0);
         return;
 }
 

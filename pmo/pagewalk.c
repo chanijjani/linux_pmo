@@ -90,11 +90,9 @@ inline void vpma_clear(struct vpma_area_struct *vpma)
 	vpma->stage2_map = NULL;
 	pmo_kill_disable_thread(vpma);
 	/* Exit without an explicit detach: drain async verification before
-	 * the vpma is freed (see pmo_wait_verify_work). */
-	if (PMO_ASYNC_CHECKSUM_IS_ENABLED()) {
-		pmo_flush_verify_batch(vpma);
-		pmo_wait_verify_work();
-	}
+	 * the vpma is freed (see pmo_wait_verify_vpma). */
+	if (PMO_ASYNC_CHECKSUM_IS_ENABLED())
+		pmo_wait_verify_vpma(vpma);
 	/*
 	 * TODO: ... this should be part of zapvpma, probably
         if(vpma->faulted_pages_ll)
@@ -130,6 +128,9 @@ inline void vpma_init(struct vpma_area_struct *vpma)
         mutex_init(&vpma->page_mutex);
 	vpma->active_verify_batch = NULL;
 	spin_lock_init(&vpma->verify_batch_lock);
+	atomic_set(&vpma->verify_inflight, 0);
+	init_waitqueue_head(&vpma->verify_done_wq);
+	atomic_set(&vpma->verify_failed, 0);
 	return;
 }
 

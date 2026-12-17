@@ -211,6 +211,14 @@ struct vpma_area_struct {
 
 	struct checksum_work *active_verify_batch;
 	spinlock_t verify_batch_lock;
+	/* K1: per-vpma in-flight async verification count + waitqueue so
+	 * psync() waits for all outstanding verifications of this vpma
+	 * before stage 1 / COPYING (without stalling on other processes). */
+	atomic_t verify_inflight;
+	wait_queue_head_t verify_done_wq;
+	/* K2: latched on checksum mismatch; psync() aborts, rolls back
+	 * shadow pages from primary, and returns -EIO instead of committing. */
+	atomic_t verify_failed;
 
 	/* I heard you like structs, so I nested a struct within a union within a
 	 * struct inside another struct. */
@@ -1077,6 +1085,7 @@ void nonblocking_disable_vpma_access(struct vpma_area_struct *vpma);
 void nonblocking_verify_fault(struct vpma_area_struct *vpma,
 		unsigned long pagenum);
 void pmo_flush_verify_batch(struct vpma_area_struct *vpma);
+void pmo_wait_verify_vpma(struct vpma_area_struct *vpma);
 void pmo_wait_verify_work(void);
 void pmo_initialize_detach_thread(struct vpma_area_struct *vpma);
 void pmo_wait_disable_work(struct vpma_area_struct *vpma);
@@ -1091,6 +1100,7 @@ void pmo_cleanup_verify_workers(void);
 #define pmo_wait_disable_work(vpma)
 #define pmo_kill_disable_thread(vpma)
 #define pmo_flush_verify_batch(vpma)
+#define pmo_wait_verify_vpma(vpma)
 #define pmo_wait_verify_work()
 #endif
 
@@ -1499,6 +1509,15 @@ void handle_pmo_hash_identical(struct vpma_area_struct *vpma,
 void pmo_assign_primary_hash(struct vpma_area_struct *vpma,
 		size_t page_offset);
 void vpma_set_sha_ranges(struct vpma_area_struct *vpma);
+
+/* K1/K2 verification barrier statistics and E4 fault-injection knobs */
+extern atomic64_t pmo_psync_verify_wait_ns;
+extern atomic64_t pmo_psync_verify_inflight_total;
+extern atomic64_t pmo_psync_verify_calls;
+extern atomic64_t pmo_verify_mismatches;
+extern atomic64_t pmo_verify_aborts;
+extern atomic_t pmo_inject_fault_page;
+extern int pmo_fault_signal;
 
 /*************************************
  * CONFIG_PMO_INTEGRITY_VERIFICATION *

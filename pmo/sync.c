@@ -15,6 +15,7 @@
 #include <linux/ftrace.h>
 #include <linux/hugetlb.h>
 #include <linux/kernel.h>
+#include <linux/ktime.h>
 #include <linux/libnvdimm.h>
 #include <linux/linkage.h>
 #include <linux/mm.h>
@@ -23,6 +24,45 @@
 #include <linux/perf_event.h>
 #include <linux/slab.h>
 #include <linux/syscalls.h>
+
+/* K2: Roll back speculative shadow modifications from primary without
+ * advancing to stage 1 / COPYING.  Called from sys_psync() after the
+ * verification barrier detects a mismatch. */
+static void pmo_abort_transaction(struct vpma_area_struct *vpma)
+{
+    struct pmo_pages *cursor;
+    struct vm_area_struct *vma = vpma->vma;
+
+    /* Never race a pending stage-2 copy from the previous commit. */
+    pmem_proxy_drain_vpma(vpma);
+
+    down_read(&vpma->pm_sem);
+    mutex_lock(&vpma->page_mutex);
+
+    if (vpma->faulted_pages_ll && !list_empty(&vpma->faulted_pages_ll->list)) {
+        list_for_each_entry(cursor, &vpma->faulted_pages_ll->list, list) {
+            unsigned long offset = (cursor->faulted_address & PAGE_MASK) -
+                                   vma->vm_start;
+            memcpy_flushcache(vpma->shadow + offset,
+                              vpma->primary + offset, PAGE_SIZE);
+        }
+    } else if (PMO_WHOLE_IS_ENABLED() && vpma->attached_size > 0) {
+        memcpy_flushcache(vpma->shadow, vpma->primary, vpma->attached_size);
+    }
+
+#ifdef CONFIG_PMO_PAGEWALK
+    pmo_unset_dirtybits(vpma);
+#else
+    pmo_traverse_or_pagewalk_unset_dirtybits(vpma);
+#endif
+    pmo_barrier();
+
+    mutex_unlock(&vpma->page_mutex);
+    up_read(&vpma->pm_sem);
+
+    atomic64_inc(&pmo_verify_aborts);
+    trace_printk("[PSYNC-Abort: rolled back shadow from primary]\n");
+}
 
 /* PSYNC */
 /* systemcall */
@@ -74,6 +114,48 @@ SYSCALL_DEFINE2(psync, __u64, starting_vma_address, __u64, size)
     /* For now, we just make sure only one thread may call psync() at a
      * time, and don't  handle memory barriers at all.*/
     mutex_lock(&vpma->psync_mutex);
+
+    /* K1: Verification barrier — wait for all outstanding speculative
+     * verifications of this vpma to finish BEFORE stage 1 (rename) and
+     * the commit point (COPYING). */
+    if (PMO_IV_IS_ENABLED() && PMO_ASYNC_CHECKSUM_IS_ENABLED()) {
+        u64 wait_start = ktime_get_ns();
+        int inflight = atomic_read(&vpma->verify_inflight);
+        u64 wait_ns;
+
+        pmo_wait_verify_vpma(vpma);
+        wait_ns = ktime_get_ns() - wait_start;
+        atomic64_add(wait_ns, &pmo_psync_verify_wait_ns);
+        atomic64_add(inflight, &pmo_psync_verify_inflight_total);
+        atomic64_inc(&pmo_psync_verify_calls);
+        trace_printk("[PSYNC-VerifyWait: inflight=%d, wait_ns=%llu]\n",
+                     inflight, wait_ns);
+    }
+
+    /* E4: Lazy (WHOLE) fault-injection check at commit time.  Runs full
+     * whole-object verification before aborting so Commit CV is paid. */
+    if (PMO_WHOLE_IS_ENABLED() && PMO_IV_IS_ENABLED() &&
+        unlikely(atomic_read(&pmo_inject_fault_page) >= 0 &&
+                 atomic_xchg(&pmo_inject_fault_page, -1) >= 0)) {
+        char lazy_hash[32];
+        size_t whole_sz = pmo->size_in_pages * PAGE_SIZE;
+
+        pmo_stats_start_psynctime_iv(&mm->pmo_stats);
+        get_sha256_hash(lazy_hash, vpma->primary, whole_sz);
+        pmo_stats_stop_psynctime_iv(&mm->pmo_stats);
+        atomic_set(&vpma->verify_failed, 1);
+        atomic64_inc(&pmo_verify_mismatches);
+        trace_printk("PMO lazy verify mismatch at psync (injected)\n");
+    }
+
+    /* K2: Never commit unverified or corrupted data.  If any verification
+     * failed, skip stage 1 / COPYING, roll back shadow from primary, and
+     * return -EIO so user space can re-execute the transaction. */
+    if (unlikely(atomic_xchg(&vpma->verify_failed, 0) != 0)) {
+        pmo_abort_transaction(vpma);
+        mutex_unlock(&vpma->psync_mutex);
+        return -EIO;
+    }
 
     /* FPMO+: the previous psync's stage 2 may still be copying shadow ->
      * primary.  The shadow is its redo source, so let it finish before stage
